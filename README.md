@@ -44,7 +44,7 @@ using MongoDbService; // Ensure this is referenced
 var builder = WebApplication.CreateBuilder(args);
 
 // Register MongoDbService (required dependency)
-builder.Services.AddMongoDbService(); 
+builder.Services.AddMongoDbServices();
 
 // Register MongoDbTokenManager services
 builder.Services.AddMongoDbTokenServices();
@@ -86,22 +86,9 @@ public class AuthenticationService
 
     public async Task<bool> VerifyCode(string userId, string code)
     {
-        // Verify the token.
-        // Returns false if token is expired or does not match.
-        bool isValid = await _tokenService.Validate(new TokenIdentifier(userId), code);
-
-        if (isValid)
-        {
-            // Ideally, consume the token so it cannot be used again
-            await _tokenService.Consume(new TokenIdentifier(userId));
-        }
-
-        return isValid;
-    }
-    
-    public async Task<bool> VerifyAndConsume(string userId, string code)
-    {
-        // Convenience method to validate and consume in one step
+        // Checks the code and uses it up in one step: of two requests with the same correct code,
+        // exactly one gets true. False if it is wrong, expired or already used.
+        // Don't call Validate and then Consume instead: two requests could both pass Validate.
         return await _tokenService.ConsumeAndValidate(new TokenIdentifier(userId), code);
     }
 }
@@ -117,7 +104,7 @@ Creates a new token or updates an existing one if valid.
 - `numberOfDigits`: (Optional) Length of the numeric code. If `0`, generates a GUID string.
 
 ### `Validate`
-Checks if a token is valid.
+Checks if a token is valid, without using it up. To accept a code once, use `ConsumeAndValidate`.
 - Returns `true` if the token matches and is not expired.
 - **Note**: This package does not include brute-force protection. Implement rate limiting at your API layer if needed.
 
@@ -142,7 +129,7 @@ builder.Services.AddMongoDbTokenServices(cleanupAfterExpiry: TimeSpan.FromHours(
 
 Set to `TimeSpan.Zero` to delete tokens immediately upon expiry.
 
-The TTL index is created on first use rather than at construction, so building your DI container does not require MongoDB to be reachable. Changing `cleanupAfterExpiry` for a collection that already has the index is applied in place.
+The TTL index is created in the background on first use, so building your DI container does not require MongoDB to be reachable, and no call waits for it. If it cannot be created, tokens still work and still expire; a warning is logged, and it is tried again after a minute. Changing `cleanupAfterExpiry` for a collection that already has the index is applied in place.
 
 ### Hardening the Stored Hash
 

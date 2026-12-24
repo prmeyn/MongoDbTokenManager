@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using MongoDB.Driver;
 using MongoDbService;
@@ -25,7 +26,7 @@ internal sealed class MongoIntegrationFixture : IAsyncDisposable
     /// </summary>
     public IMongoDatabase Database => _mongoService.Database;
 
-    public MongoIntegrationFixture(TimeSpan? cleanupAfterExpiry = null, string? hashPepper = null)
+    public MongoIntegrationFixture(TimeSpan? cleanupAfterExpiry = null, string? hashPepper = null, List<string>? log = null)
     {
         var connectionString = Environment.GetEnvironmentVariable("MONGODB_CONNECTION_STRING") ?? "mongodb://localhost:27017";
         _databaseName = "TokenManagerTestDb_" + Guid.NewGuid();
@@ -39,11 +40,26 @@ internal sealed class MongoIntegrationFixture : IAsyncDisposable
             .Build();
 
         _mongoService = new MongoService(configuration, NullLogger<MongoService>.Instance);
-        TokenService = new MongoDbTokenService(_mongoService, cleanupAfterExpiry, hashPepper);
+        TokenService = new MongoDbTokenService(_mongoService, cleanupAfterExpiry, hashPepper, log is null ? null : new ListLogger(log));
+    }
+
+    /// <summary>Another service over the same database.</summary>
+    public MongoDbTokenService Restarted(TimeSpan? cleanupAfterExpiry) => new(_mongoService, cleanupAfterExpiry);
+
+    private sealed class ListLogger(List<string> log) : ILogger<MongoDbTokenService>
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            lock (log) { log.Add(formatter(state, exception)); }
+        }
     }
 
     public async ValueTask DisposeAsync()
     {
+        // Index creation still running would bring the database back after the drop.
+        await TokenService.IndexesSettled;
         // Deliberately not passing TestContext.Current.CancellationToken: cleanup must still
         // run when a test is cancelled or times out, otherwise the database is left behind.
         await _mongoService.Database.Client.DropDatabaseAsync(_databaseName);

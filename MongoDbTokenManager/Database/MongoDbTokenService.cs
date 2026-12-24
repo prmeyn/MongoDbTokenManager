@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using MongoDB.Bson;
 using MongoDB.Driver;
 using MongoDbService;
@@ -13,66 +14,60 @@ namespace MongoDbTokenManager.Database
         private readonly IMongoCollection<Tokens> _tokenCollection;
         private readonly string? _hashPepper;
         private readonly TimeSpan _ttlExpiry;
-        private readonly SemaphoreSlim _ttlIndexGate = new(1, 1);
-        private volatile bool _ttlIndexReady;
+        private readonly BackgroundIndexes _indexes;
 
 		public MongoDbTokenService(
 			MongoService mongoService,
 			TimeSpan? cleanupAfterExpiry = null,
 			string? hashPepper = null)
+			: this(mongoService, cleanupAfterExpiry, hashPepper, logger: null)
+        {
+        }
+
+		/// <summary>As the other constructor, and logs when the index that deletes expired tokens cannot be created.</summary>
+		public MongoDbTokenService(
+			MongoService mongoService,
+			TimeSpan? cleanupAfterExpiry,
+			string? hashPepper,
+			ILogger<MongoDbTokenService>? logger)
         {
             _hashPepper = hashPepper;
             _ttlExpiry = cleanupAfterExpiry ?? TimeSpan.FromHours(24);
             _tokenCollection = mongoService.Database.GetCollection<Tokens>(nameof(Tokens), new MongoCollectionSettings() { ReadConcern = ReadConcern.Majority, WriteConcern = WriteConcern.WMajority });
+            _indexes = new BackgroundIndexes(
+                CreateTtlIndex,
+                exception => logger?.LogWarning(exception, "Unable to ensure the expiry index on {Collection}; until it exists expired tokens are not being deleted. They are still refused.", nameof(Tokens)));
         }
 
-        /// <summary>
-        /// Creates the TTL index on first use. Deferred out of the constructor so that
-        /// building the DI container does not block on a network round trip, and so an
-        /// unreachable database surfaces on the call that needs it rather than at startup.
-        /// A failed attempt is not cached, so a transient outage does not disable the service.
-        /// </summary>
-        private async Task EnsureTtlIndex()
-        {
-            if (_ttlIndexReady)
-            {
-                return;
-            }
+        /// <summary>Completes when the current attempt to create the index has ended.</summary>
+        internal Task IndexesSettled => _indexes.Ensure();
 
-            await _ttlIndexGate.WaitAsync();
+        /// <summary>
+        /// Creates the TTL index. Started by the first call and not waited for: it only cleans up, since
+        /// expiry is checked whenever a token is used. A call made while the database is unreachable
+        /// fails on its own query, after one timeout.
+        /// </summary>
+        private async Task CreateTtlIndex()
+        {
+            // Deliberately unnamed, so the driver derives "ExpiresAt_1" - the name every
+            // release up to 10.1.0 produced. Requesting the same key pattern under any
+            // other name is a conflict on a collection that already has this index.
+            var indexModel = new CreateIndexModel<Tokens>(
+                Builders<Tokens>.IndexKeys.Ascending(t => t.ExpiresAt),
+                new CreateIndexOptions { ExpireAfter = _ttlExpiry }
+            );
+
             try
             {
-                if (_ttlIndexReady)
-                {
-                    return;
-                }
-
-                // Deliberately unnamed, so the driver derives "ExpiresAt_1" - the name every
-                // release up to 10.1.0 produced. Requesting the same key pattern under any
-                // other name is a conflict on a collection that already has this index.
-                var indexModel = new CreateIndexModel<Tokens>(
-                    Builders<Tokens>.IndexKeys.Ascending(t => t.ExpiresAt),
-                    new CreateIndexOptions { ExpireAfter = _ttlExpiry }
-                );
-
-                try
-                {
-                    await _tokenCollection.Indexes.CreateOneAsync(indexModel);
-                }
-                catch (MongoCommandException e) when (e.Code is IndexOptionsConflictErrorCode or IndexKeySpecsConflictErrorCode)
-                {
-                    // An index on ExpiresAt already exists with different options. MongoDB
-                    // refuses to recreate it, so amend it in place. Without this, passing a
-                    // cleanupAfterExpiry that differs from the one the collection was created
-                    // with - which README documents doing - would throw on every call.
-                    await AmendTtlOnExistingIndex();
-                }
-
-                _ttlIndexReady = true;
+                await _tokenCollection.Indexes.CreateOneAsync(indexModel);
             }
-            finally
+            catch (MongoCommandException e) when (e.Code is IndexOptionsConflictErrorCode or IndexKeySpecsConflictErrorCode)
             {
-                _ttlIndexGate.Release();
+                // An index on ExpiresAt already exists with different options. MongoDB
+                // refuses to recreate it, so amend it in place. Without this, a
+                // cleanupAfterExpiry that differs from the one the collection was created
+                // with - which README documents passing - would never take effect.
+                await AmendTtlOnExistingIndex();
             }
         }
 
@@ -133,7 +128,7 @@ namespace MongoDbTokenManager.Database
         public override async Task Consume(TokenIdentifier id)
         {
             var idAsString = RequireIdentifier(id);
-            await EnsureTtlIndex();
+            _ = _indexes.Ensure();
             await _tokenCollection.DeleteOneAsync(FilterById(idAsString));
         }
 
@@ -146,7 +141,7 @@ namespace MongoDbTokenManager.Database
                 return false;
             }
 
-            await EnsureTtlIndex();
+            _ = _indexes.Ensure();
 
             var tokenInDb = await _tokenCollection.Find(FilterById(idAsString)).FirstOrDefaultAsync();
 
@@ -174,7 +169,7 @@ namespace MongoDbTokenManager.Database
             ArgumentOutOfRangeException.ThrowIfNegative(numberOfDigits);
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(validityInSeconds);
 
-            await EnsureTtlIndex();
+            _ = _indexes.Ensure();
 
             // No need to look for and delete an existing token first: the upsert below
             // replaces it in a single round trip, and deleting it beforehand left a window
@@ -198,7 +193,7 @@ namespace MongoDbTokenManager.Database
                 return false;
             }
 
-            await EnsureTtlIndex();
+            _ = _indexes.Ensure();
 
 			var tokenInDb = await _tokenCollection.Find(FilterById(idAsString)).FirstOrDefaultAsync();
 

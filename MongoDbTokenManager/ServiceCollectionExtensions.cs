@@ -1,4 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using MongoDbService;
 using MongoDbTokenManager.Database;
 
@@ -32,7 +33,8 @@ namespace MongoDbTokenManager
 			services.AddSingleton(serviceProvider => new MongoDbTokenService(
 				serviceProvider.GetRequiredService<MongoService>(),
 				cleanupAfterExpiry,
-				hashPepper));
+				hashPepper,
+				serviceProvider.GetService<ILogger<MongoDbTokenService>>()));
 
 			// Resolving the base type is what makes AbstractTokenService substitutable. It
 			// forwards to the same singleton so both registrations share one instance.

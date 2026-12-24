@@ -182,6 +182,7 @@ public class TokenServiceTests
         Assert.True(await fixture.TokenService.Validate(tokenId, token));
 
         // The existing index was amended in place, not duplicated.
+        await fixture.TokenService.IndexesSettled;
         using var cursor = await collection.Indexes.ListAsync(TestContext.Current.CancellationToken);
         var indexes = await cursor.ToListAsync(TestContext.Current.CancellationToken);
         var onExpiresAt = indexes.Where(i => i["key"].AsBsonDocument.Contains(nameof(Tokens.ExpiresAt))).ToList();
@@ -194,18 +195,19 @@ public class TokenServiceTests
     [Fact]
     public async Task CleanupAfterExpiry_CanBeChangedOnAnExistingCollection()
     {
-        // MongoDB raises IndexOptionsConflict when an index is recreated with different
-        // options, so a second service with a different TTL used to throw on every call.
+        // MongoDB raises IndexOptionsConflict when an index is recreated with different options.
         await using var fixture = new MongoIntegrationFixture(cleanupAfterExpiry: TimeSpan.FromHours(24));
-        var tokenId = new TokenIdentifier("test-user-ttl");
+        await fixture.TokenService.Generate("test-log-id-ttl", "test-user-ttl", 300, 6);
+        await fixture.TokenService.IndexesSettled;
 
-        await fixture.TokenService.Generate("test-log-id-ttl", tokenId, 300, 6);
+        // The same collection, as after a restart with another setting.
+        var restarted = fixture.Restarted(cleanupAfterExpiry: TimeSpan.FromHours(1));
+        var token = await restarted.Generate("test-log-id-ttl-2", "test-user-ttl", 300, 6);
+        await restarted.IndexesSettled;
 
-        var withDifferentTtl = new MongoIntegrationFixture(cleanupAfterExpiry: TimeSpan.FromHours(1));
-        await using (withDifferentTtl)
-        {
-            var token = await withDifferentTtl.TokenService.Generate("test-log-id-ttl-2", tokenId, 300, 6);
-            Assert.True(await withDifferentTtl.TokenService.Validate(tokenId, token));
-        }
+        Assert.True(await restarted.Validate("test-user-ttl", token));
+        using var cursor = await fixture.Database.GetCollection<Tokens>(nameof(Tokens)).Indexes.ListAsync(TestContext.Current.CancellationToken);
+        var expiry = Assert.Single(await cursor.ToListAsync(TestContext.Current.CancellationToken), index => index.Contains("expireAfterSeconds"));
+        Assert.Equal(3600, expiry["expireAfterSeconds"].ToDouble());
     }
 }
